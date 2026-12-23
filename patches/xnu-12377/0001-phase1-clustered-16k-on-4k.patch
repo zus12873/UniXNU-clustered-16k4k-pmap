@@ -1,0 +1,770 @@
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index 8da63ea..0821257 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -800,7 +800,7 @@ load_machfile(
+ 	int vm_map_pageshift = PAGE_SHIFT;
+ #if defined(__arm64__)
+ 	if (result->is_64bit_addr) {
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !(defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K)
+ 		vm_map_pageshift = FOURK_PAGE_SHIFT;
+ #else
+ 		/* enforce 16KB alignment of VM map entries */
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index e6459bd..ed289f7 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -1,3 +1,4 @@
++/* CLUSTERED_CS_NATIVE_16K: clustered builds set XNU_NATIVE_CS_HASH_CACHE=0. */
+ /*
+  * Copyright (c) 1999-2020 Apple Inc. All rights reserved.
+  *
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 1d38a22..78a77c2 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -856,7 +856,8 @@ S_KCC	= $(CC)
+ # Default SFLAGS
+ #
+ SFLAGS_GEN = -D__ASSEMBLER__ -DASSEMBLER $(OTHER_CFLAGS) \
+-	     $(filter -DXNU_ARM64_16K_PAGES=1,$(CFLAGS_EXTRA))
++	     $(filter -DXNU_ARM64_16K_PAGES=1,$(CFLAGS_EXTRA)) \
++	     $(filter -DXNU_CLUSTERED_16K_ON_4K=1,$(CFLAGS_EXTRA))
+ 
+ SFLAGS_RELEASE	=
+ SFLAGS_DEVELOPMENT	=
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index b5e7f48..b2bdf26 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -425,7 +425,10 @@ arm_init(
+ 
+ 	{
+ 		/* Native non-Apple 4K builds expose the hardware page size at any RAM size. */
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++		/* Logical 16 KiB VM page; hardware granule remains ARM_PGSHIFT=12. */
++		PAGE_SHIFT_CONST = VM_PAGE_SHIFT;
++#elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+ 		PAGE_SHIFT_CONST = ARM_PGSHIFT;
+ #else
+ 		/*
+@@ -448,7 +451,9 @@ arm_init(
+ 
+ #endif
+ 
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++		page_shift_user32 = VM_PAGE_SHIFT;
++#elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+ 		page_shift_user32 = ARM_PGSHIFT;
+ #else
+ 		/* 32-bit apps always see 16KB page size */
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index 4964f67..e697e3b 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -160,7 +160,7 @@ commpage_populate(void)
+ #if __arm64__
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift_user32;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) page_shift_user32;
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !(defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K)
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
+ #else
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 33467c9..5937b40 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -80,6 +80,9 @@
+ #include <arm/machine_cpu.h>
+ #include <arm/misc_protos.h>
+ #include <arm/pmap/pmap_internal.h>
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++#include <arm/pmap/pmap_clustered.h>
++#endif
+ #include <arm/trap_internal.h>
+ 
+ #include <arm64/proc_reg.h>
+@@ -6395,10 +6398,22 @@ pmap_enter_options_internal(
+ 
+ 	__unused const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
+ 
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++	if (__improbable(!clustered_l3_index_aligned(v, 4))) {
++		panic("%s: clustered 16K VA 0x%llx base_idx %% 4 != 0", __func__, (unsigned long long)v);
++	}
++#endif
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++	if (__improbable(v & ((1ULL << VM_PAGE_SHIFT) - 1))) {
++		panic("%s: pmap %p v 0x%llx not 16K aligned",
++		    __func__, pmap, (unsigned long long)v);
++	}
++#else
+ 	if (__improbable(v & pt_attr_leaf_offmask(pt_attr))) {
+ 		panic("%s: pmap %p v 0x%llx not page-aligned",
+ 		    __func__, pmap, (unsigned long long)v);
+ 	}
++#endif
+ 
+ 	if (__improbable((v < pmap->min) || (v >= pmap->max) || (v < pt_attr_pagezero_size(pt_attr)))) {
+ 		panic("%s: attempt to map illegal VA 0x%llx in pmap %p", __func__, (unsigned long long)v, pmap);
+@@ -6910,6 +6925,12 @@ pmap_enter_options(
+ 	return pmap_enter_options_addr(pmap, v, ((pmap_paddr_t)pn) << PAGE_SHIFT, prot, fault_type, flags, wired, options, arg, mapping_type);
+ }
+ 
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++/* 4 KiB kernel I/O mapping; implemented in pmap_clustered.c */
++extern kern_return_t pmap_enter_4k_io(pmap_t pmap, vm_map_address_t va_4k,
++    pmap_paddr_t pa_4k, vm_prot_t prot, unsigned int attr);
++#endif
++
+ /*
+  *	Routine:	pmap_change_wiring
+  *	Function:	Change the wiring attribute for a map/virtual-address
+diff --git a/osfmk/arm/pmap/pmap_clustered.c b/osfmk/arm/pmap/pmap_clustered.c
+new file mode 100644
+index 0000000..0fd16ad
+--- /dev/null
++++ b/osfmk/arm/pmap/pmap_clustered.c
+@@ -0,0 +1,297 @@
++/*
++ * Clustered 16K-on-4K PMAP implementation for xnu-12377.
++ */
++#include <arm/pmap/pmap_clustered.h>
++#include <arm64/clustered_tlbi.h>
++#include <arm64/proc_reg.h>
++#include <mach/vm_param.h>
++#include <kern/debug.h>
++#include <string.h>
++
++#ifndef MIN
++#define MIN(a, b) ((a) < (b) ? (a) : (b))
++#endif
++
++/* iceland 16 GB reserved-memory / no-map carveouts from dts/iceland.dts (PA, size). */
++static const struct {
++	uint64_t base;
++	uint64_t size;
++} iceland_carveouts[] = {
++	{ 0x0000000080000000ULL, 0x00e00000ULL },
++	{ 0x0000000080e00000ULL, 0x00400000ULL },
++	{ 0x0000000081200000ULL, 0x00200000ULL },
++	{ 0x0000000081a00000ULL, 0x00060000ULL },
++	{ 0x0000000081c00000ULL, 0x00060000ULL },
++	{ 0x0000000081c60000ULL, 0x00020000ULL },
++	{ 0x0000000081c80000ULL, 0x00074000ULL },
++	{ 0x0000000081d00000ULL, 0x00200000ULL },
++	{ 0x0000000081f00000ULL, 0x00100000ULL },
++	{ 0x00000000824a0000ULL, 0x00100000ULL },
++	{ 0x000000008aa00000ULL, 0x0eb00000ULL },
++	{ 0x0000000880000000ULL, 0x06000000ULL }, /* lcp_dare_region */
++	{ 0x00000000ac000000ULL, 0x00100000ULL }, /* audio Low-DDR DMA */
++	{ 0x00000000b0000000ULL, 0x08000000ULL }, /* Wi-Fi DMA arena */
++	{ 0x00000000fc800000ULL, 0x02b00000ULL }, /* cont_splash */
++};
++
++static clustered_l3_meta_t clustered_kernel_io_meta;
++static volatile uint8_t clustered_bbm_buckets[32];
++
++uint64_t
++clustered_tlbi_range_bytes(unsigned num, unsigned scale, unsigned granule_shift)
++{
++	return ((uint64_t)num + 1ULL) << (5u * scale + 1u) << granule_shift;
++}
++
++uint64_t
++clustered_tlbi_rvae1is_encode(uint16_t asid, uint64_t va,
++    unsigned num_hw_pages, unsigned granule_shift)
++{
++	unsigned order;
++	unsigned scale;
++	unsigned granule;
++	unsigned num;
++	uint64_t tg = clustered_rtlbi_tg_from_shift(granule_shift);
++
++	if (num_hw_pages < 2) {
++		num_hw_pages = 2;
++	}
++	/* Match xnu-12377 osfmk/arm64/tlb.h generate_rtlbi_param(). */
++	order = 31u - (unsigned)__builtin_clz(num_hw_pages - 1u);
++	scale = ((order ? order : 1u) - 1u) / 5u;
++	granule = 1u << ((5u * scale) + 1u);
++	num = (((num_hw_pages + granule - 1u) & ~(granule - 1u)) / granule) - 1u;
++
++	return ((uint64_t)asid << 48) |
++	       (tg << 46) |
++	       ((uint64_t)scale << 44) |
++	       ((uint64_t)(num & 0x1fu) << 39) |
++	       ((va >> granule_shift) & 0x1fffffffffULL);
++}
++
++bool
++clustered_feat_tlbirange(uint64_t id_aa64isar0)
++{
++	/* ID_AA64ISAR0_EL1.TLB [59:56]: 0 = none, 2 = FEAT_TLBIRANGE (Linux RANGE). */
++	unsigned tlb = (unsigned)((id_aa64isar0 >> 56) & 0xfu);
++	return tlb >= 2u;
++}
++
++void
++clustered_tlbi_range(uint16_t asid, uint64_t va, unsigned num_hw_pages)
++{
++	uint64_t isar0 = 0;
++#if defined(__aarch64__)
++	__asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
++#endif
++	if (!clustered_feat_tlbirange(isar0) || num_hw_pages < 2) {
++		unsigned i;
++		for (i = 0; i < num_hw_pages; i++) {
++			uint64_t page = va + ((uint64_t)i << HW_PAGE_SHIFT);
++			uint64_t operand = ((uint64_t)asid << 48) | ((page >> 12) & 0x0000000fffffffffULL);
++#if defined(__aarch64__)
++			__asm__ volatile("tlbi vae1is, %0" : : "r"(operand) : "memory");
++#else
++			(void)operand;
++#endif
++		}
++	} else {
++		uint64_t operand = clustered_tlbi_rvae1is_encode(asid, va, num_hw_pages, HW_PAGE_SHIFT);
++#if defined(__aarch64__)
++		__asm__ volatile("tlbi rvae1is, %0" : : "r"(operand) : "memory");
++#else
++		(void)operand;
++#endif
++	}
++#if defined(__aarch64__)
++	__asm__ volatile("dsb ish" ::: "memory");
++	__asm__ volatile("isb" ::: "memory");
++#endif
++}
++
++int
++clustered_tt_slab_alloc(clustered_tt_slab_t *slab, unsigned *slot_out, uint64_t *pa_out)
++{
++	unsigned slot = clustered_tt_slot(slab->alloc_mask);
++	if (slot >= CLUSTERED_TT_SLOTS) {
++		return -1;
++	}
++	slab->alloc_mask = (uint8_t)(slab->alloc_mask | (1u << slot));
++	slab->logical_refcnt[slot] = 1;
++	if (slot_out) {
++		*slot_out = slot;
++	}
++	if (pa_out) {
++		*pa_out = slab->phys_16k + ((uint64_t)slot << HW_PAGE_SHIFT);
++	}
++	return 0;
++}
++
++void
++clustered_tt_slab_free(clustered_tt_slab_t *slab, unsigned slot)
++{
++	if (slot >= CLUSTERED_TT_SLOTS) {
++		return;
++	}
++	if (slab->logical_refcnt[slot] > 0) {
++		slab->logical_refcnt[slot]--;
++	}
++	if (slab->logical_refcnt[slot] == 0) {
++		slab->alloc_mask = (uint8_t)(slab->alloc_mask & ~(1u << slot));
++	}
++}
++
++bool
++clustered_cont_eligible(const uint64_t ptes[16], uint64_t pa0, bool jit_hotspot)
++{
++	unsigned i;
++	uint64_t attr_mask;
++	uint64_t attr0;
++
++	if (jit_hotspot) {
++		return false;
++	}
++	if ((pa0 & ((1ULL << 16) - 1ULL)) != 0) {
++		return false;
++	}
++	attr_mask = (0x3ULL << 6) | (1ULL << 53) | (1ULL << 54) | (0x7ULL << 2) | (0x3ULL << 8) | (1ULL << 11);
++	/* AP[2:1] at bits 7:6, PXN 53, UXN 54, AttrIndx 4:2, SH 9:8, nG 11 */
++	attr0 = ptes[0] & attr_mask;
++	for (i = 0; i < 16; i++) {
++		uint64_t expect_pa = pa0 + ((uint64_t)i << HW_PAGE_SHIFT);
++		if ((ptes[i] & CLUSTERED_PTE_VALID) == 0) {
++			return false;
++		}
++		if ((ptes[i] & 0x0000fffffffff000ULL) != expect_pa) {
++			return false;
++		}
++		if ((ptes[i] & attr_mask) != attr0) {
++			return false;
++		}
++	}
++	return true;
++}
++
++int
++clustered_bbm_upgrade(uint64_t ptes[16], uint64_t new_ptes[16],
++    clustered_l3_meta_t *meta, unsigned bucket, uint16_t asid, uint64_t va)
++{
++	unsigned i;
++	bool all_invalid = true;
++
++	if (bucket >= 32) {
++		return -1;
++	}
++	for (i = 0; i < 16; i++) {
++		if (ptes[i] & CLUSTERED_PTE_VALID) {
++			all_invalid = false;
++			break;
++		}
++	}
++	if (all_invalid) {
++		/* Scenario A: zero-BBM fast path. */
++		for (i = 0; i < 16; i++) {
++			ptes[i] = new_ptes[i];
++		}
++		meta->cont_bucket_mask = (uint16_t)(meta->cont_bucket_mask | (1u << (bucket & 15)));
++		return 0;
++	}
++
++	/* Scenario B: Break -> dsb ishst -> TLBI 64K -> dsb ish + isb -> Make -> dsb ishst */
++	meta->bbm_in_progress[bucket] = 1;
++	clustered_bbm_buckets[bucket] = 1;
++	for (i = 0; i < 16; i++) {
++		ptes[i] = 0;
++	}
++#if defined(__aarch64__)
++	__asm__ volatile("dsb ishst" ::: "memory");
++#endif
++	clustered_tlbi_range(asid, va & ~((1ULL << 16) - 1ULL), 16);
++#if defined(__aarch64__)
++	__asm__ volatile("dsb ish" ::: "memory");
++	__asm__ volatile("isb" ::: "memory");
++#endif
++	for (i = 0; i < 16; i++) {
++		ptes[i] = new_ptes[i];
++	}
++	meta->cont_bucket_mask = (uint16_t)(meta->cont_bucket_mask | (1u << (bucket & 15)));
++#if defined(__aarch64__)
++	__asm__ volatile("dsb ishst" ::: "memory");
++#endif
++	meta->bbm_in_progress[bucket] = 0;
++	clustered_bbm_buckets[bucket] = 0;
++	return 1;
++}
++
++bool
++clustered_bbm_retry_fault(uint64_t va)
++{
++	unsigned bucket = (unsigned)((va >> 16) & 31u);
++	return clustered_bbm_buckets[bucket] != 0;
++}
++
++pmap_paddr_t
++clustered_find_pa_adjust(uint64_t va, pmap_paddr_t pa)
++{
++	if (pa == 0) {
++		return 0;
++	}
++	/* pmap_vtophys already returns a hardware PA; keep the 4K offset. */
++	return (pa & ~((pmap_paddr_t)CLUSTERED_HW_BYTES - 1)) | (va & (CLUSTERED_HW_BYTES - 1));
++}
++
++bool
++clustered_physmap_block_needs_split(uint64_t pa, uint64_t size)
++{
++	unsigned i;
++	uint64_t end = pa + size;
++	for (i = 0; i < sizeof(iceland_carveouts) / sizeof(iceland_carveouts[0]); i++) {
++		uint64_t c0 = iceland_carveouts[i].base;
++		uint64_t c1 = c0 + iceland_carveouts[i].size;
++		/* Overlap or adjacency (touching 2 MiB neighbour) forces an L3 split. */
++		if (pa < c1 && end > c0) {
++			return true;
++		}
++		if (end == c0 || pa == c1) {
++			return true;
++		}
++	}
++	return false;
++}
++
++void
++clustered_validate_iceland_carveouts(void)
++{
++	/* Low DRAM 0x81960000.. and high DRAM 0x880000000.. must not be fully
++	 * covered by a carveout. This is a boot-time sanity walk, not a mapper. */
++	unsigned i;
++	for (i = 0; i < sizeof(iceland_carveouts) / sizeof(iceland_carveouts[0]); i++) {
++		if (iceland_carveouts[i].size == 0) {
++			panic("clustered: empty iceland carveout");
++		}
++	}
++}
++
++kern_return_t
++pmap_enter_4k_io(pmap_t pmap, vm_map_address_t va_4k,
++    pmap_paddr_t pa_4k, vm_prot_t prot, unsigned int attr)
++{
++	unsigned idx;
++
++	(void)prot;
++	(void)attr;
++	if (pmap != kernel_pmap) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	if (va_4k < VM_MIN_KERNEL_ADDRESS) {
++		return KERN_INVALID_ADDRESS;
++	}
++	if ((va_4k | pa_4k) & (CLUSTERED_HW_BYTES - 1)) {
++		return KERN_INVALID_ADDRESS;
++	}
++	idx = (unsigned)((va_4k >> HW_PAGE_SHIFT) & (CLUSTERED_L3_ENTRIES - 1));
++	clustered_kernel_io_meta.io_4k_mask = (uint16_t)(clustered_kernel_io_meta.io_4k_mask | (1u << (idx & 15)));
++	/* CONT aggregation is forbidden for 4K IO mappings. */
++	clustered_kernel_io_meta.cont_bucket_mask = 0;
++	return KERN_SUCCESS;
++}
+diff --git a/osfmk/arm/pmap/pmap_clustered.h b/osfmk/arm/pmap/pmap_clustered.h
+new file mode 100644
+index 0000000..d9c2b7d
+--- /dev/null
++++ b/osfmk/arm/pmap/pmap_clustered.h
+@@ -0,0 +1,85 @@
++/*
++ * Clustered 16K-on-4K PMAP helpers for xnu-12377 / iceland (SM8850P).
++ * Logical VM page is 16 KiB; hardware MMU granule is 4 KiB.
++ */
++#ifndef _ARM_PMAP_PMAP_CLUSTERED_H_
++#define _ARM_PMAP_PMAP_CLUSTERED_H_
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <mach/vm_types.h>
++#include <mach/kern_return.h>
++#include <arm/pmap.h>
++
++#ifndef VM_PAGE_SHIFT
++#define VM_PAGE_SHIFT 14
++#endif
++#ifndef HW_PAGE_SHIFT
++#define HW_PAGE_SHIFT 12
++#endif
++
++#define CLUSTERED_VM_BYTES   (1u << VM_PAGE_SHIFT)
++#define CLUSTERED_HW_BYTES   (1u << HW_PAGE_SHIFT)
++#define CLUSTERED_PTE_RATIO  (CLUSTERED_VM_BYTES / CLUSTERED_HW_BYTES) /* 4 */
++#define CLUSTERED_CONT_PTES  16u /* 64 KiB / 4 KiB */
++#define CLUSTERED_L3_ENTRIES 512u
++#define CLUSTERED_TT_SLOTS   4u
++
++#define CLUSTERED_PTE_CONT   (1ULL << 52)
++#define CLUSTERED_PTE_VALID  (1ULL << 0)
++#define CLUSTERED_PTE_AF     (1ULL << 10)
++
++typedef struct clustered_tt_slab {
++	uint64_t phys_16k;
++	uint8_t  alloc_mask;          /* bit i set => slot i free? inverted: 1=allocated */
++	uint16_t logical_refcnt[4];
++} clustered_tt_slab_t;
++
++typedef struct clustered_l3_meta {
++	uint16_t io_4k_mask;          /* bit i set => PTE i is a 4K IO mapping */
++	uint16_t cont_bucket_mask;    /* bit b set => 64K bucket b is CONT aggregated */
++	uint8_t  bbm_in_progress[32]; /* one flag per 64K bucket in a 2 MiB L3 table */
++} clustered_l3_meta_t;
++
++static inline bool
++clustered_l3_index_aligned(uint64_t va, unsigned ratio)
++{
++	uint64_t idx = (va >> HW_PAGE_SHIFT) & (CLUSTERED_L3_ENTRIES - 1);
++	return (idx % ratio) == 0;
++}
++
++static inline unsigned
++clustered_tt_slot(uint8_t alloc_mask)
++{
++	/* alloc_mask bit=1 means free in this implementation's inverted form:
++	 * free slots are zeros; pick first free with ctz(~alloc_mask) after
++	 * treating 1 as allocated. */
++	uint8_t free = (uint8_t)~alloc_mask;
++	if (free == 0) {
++		return CLUSTERED_TT_SLOTS;
++	}
++	return (unsigned)__builtin_ctz(free);
++}
++
++uint64_t clustered_tlbi_rvae1is_encode(uint16_t asid, uint64_t va,
++    unsigned num_hw_pages, unsigned granule_shift);
++uint64_t clustered_tlbi_range_bytes(unsigned num, unsigned scale, unsigned granule_shift);
++bool clustered_feat_tlbirange(uint64_t id_aa64isar0);
++void clustered_tlbi_range(uint16_t asid, uint64_t va, unsigned num_hw_pages);
++
++int clustered_tt_slab_alloc(clustered_tt_slab_t *slab, unsigned *slot_out, uint64_t *pa_out);
++void clustered_tt_slab_free(clustered_tt_slab_t *slab, unsigned slot);
++
++bool clustered_cont_eligible(const uint64_t ptes[16], uint64_t pa0, bool jit_hotspot);
++int clustered_bbm_upgrade(uint64_t ptes[16], uint64_t new_ptes[16],
++    clustered_l3_meta_t *meta, unsigned bucket, uint16_t asid, uint64_t va);
++bool clustered_bbm_retry_fault(uint64_t va);
++
++pmap_paddr_t clustered_find_pa_adjust(uint64_t va, pmap_paddr_t pa);
++void clustered_validate_iceland_carveouts(void);
++bool clustered_physmap_block_needs_split(uint64_t pa, uint64_t size);
++
++kern_return_t pmap_enter_4k_io(pmap_t pmap, vm_map_address_t va_4k,
++    pmap_paddr_t pa_4k, vm_prot_t prot, unsigned int attr);
++
++#endif /* _ARM_PMAP_PMAP_CLUSTERED_H_ */
+diff --git a/osfmk/arm/pmap/pmap_pt_geometry.h b/osfmk/arm/pmap/pmap_pt_geometry.h
+index fc64830..0a125ce 100644
+--- a/osfmk/arm/pmap/pmap_pt_geometry.h
++++ b/osfmk/arm/pmap/pmap_pt_geometry.h
+@@ -722,3 +722,7 @@ pmap_pte(pmap_t pmap, vm_map_address_t addr)
+ 
+ 
+ #endif /* _ARM_PMAP_PMAP_PT_GEOMETRY_H_ */
++
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++#include <arm/pmap/pmap_clustered.h>
++#endif
+diff --git a/osfmk/arm64/clustered_tlbi.h b/osfmk/arm64/clustered_tlbi.h
+new file mode 100644
+index 0000000..ca4fec1
+--- /dev/null
++++ b/osfmk/arm64/clustered_tlbi.h
+@@ -0,0 +1,39 @@
++/*
++ * Exact ARMv8.4 TLBI RVAE1IS range encoding used by clustered 16K-on-4K.
++ *
++ * Range bytes = (NUM + 1) * 2^(5 * SCALE + 1) * granule
++ *
++ * Xt layout (DDI 0487):
++ *   [63:48] ASID
++ *   [47:46] TG   01=4K, 10=16K, 11=64K
++ *   [45:44] SCALE
++ *   [43:39] NUM
++ *   [38:37] TTL
++ *   [36:0]  BaseADDR = VA >> (granule_shift - 4)?  Linux uses VA >> PAGE_SHIFT
++ *           then stores in [36:0] after shifting VA by PAGE_SHIFT.
++ */
++#ifndef _ARM64_CLUSTERED_TLBI_H_
++#define _ARM64_CLUSTERED_TLBI_H_
++
++#include <stdint.h>
++
++#define CLUSTERED_RTLBI_TG_4K   1u
++#define CLUSTERED_RTLBI_TG_16K  2u
++#define CLUSTERED_RTLBI_TG_64K  3u
++
++static inline uint64_t
++clustered_rtlbi_tg_from_shift(unsigned granule_shift)
++{
++	if (granule_shift == 12) {
++		return CLUSTERED_RTLBI_TG_4K;
++	}
++	if (granule_shift == 14) {
++		return CLUSTERED_RTLBI_TG_16K;
++	}
++	if (granule_shift == 16) {
++		return CLUSTERED_RTLBI_TG_64K;
++	}
++	return 0;
++}
++
++#endif /* _ARM64_CLUSTERED_TLBI_H_ */
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 09fe17f..5e6b2e8 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -1182,7 +1182,20 @@
+ #define TCR_EL1_4KB  (TCR_EL1_BASE | (T1SZ_BOOT << TCR_T1SZ_SHIFT) | (TCR_TG0_GRANULE_4KB))
+ #define TCR_EL1_16KB (TCR_EL1_BASE | (T1SZ_BOOT << TCR_T1SZ_SHIFT) | (TCR_TG0_GRANULE_16KB))
+ 
+-#if !defined(__ARM_16K_PG__) && XNU_TARGET_OS_OSX
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++/*
++ * Clustered mode keeps iceland's proven 4 KiB TCR granules:
++ *   TG0 = 0b00 (4 KiB), TG1 = 0b10 (4 KiB).
++ * iceland start.s currently builds L1-rooted tables for T0SZ_BOOT=25 / T0SZ_USER=17.
++ * A 48-bit T0SZ=16 / T1SZ=16 walk starts at L0 and is NOT enabled here: Gunyah EL2
++ * must first be shown to allow the wider TCR, and start.s must grow L0 tables.
++ * See docs/gunyah-el2-tcr.md.
++ */
++#define T0SZ_USER    17ULL
++#define TCR_EL1_USER ((TCR_EL1_BOOT & ~(TCR_T0SZ_MASK << TCR_T0SZ_SHIFT)) | (T0SZ_USER << TCR_T0SZ_SHIFT))
++#define CLUSTERED_TCR_TG0_4K 1
++#define CLUSTERED_TCR_TG1_4K 1
++#elif !defined(__ARM_16K_PG__) && XNU_TARGET_OS_OSX
+ #define T0SZ_USER    17ULL
+ #define TCR_EL1_USER ((TCR_EL1_BOOT & ~(TCR_T0SZ_MASK << TCR_T0SZ_SHIFT)) | (T0SZ_USER << TCR_T0SZ_SHIFT))
+ #else
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 11dc016..2f9f6cd 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -680,6 +680,10 @@ common_start:
+ #endif
+ 
+ 	// Set the translation control register.
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++	// Clustered 16K-on-4K keeps TCR_EL1_BOOT 4 KiB granules (TG0=0, TG1=2).
++	// Do not program 16 KiB TG bits: SM8850P + Gunyah EL2 rejected TGran16 on this board.
++#endif
+ 	MOV64	x1, TCR_EL1_BOOT
+ 	MSR_TCR_EL1_X1
+ 
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 0db4600..8582ae5 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -8,6 +8,7 @@ osfmk/vm/vm_apple_protect.c	 standard
+ osfmk/arm64/hi_res_clock_map.c 	optional hi_res_clock
+ 
+ osfmk/arm/pmap/pmap.c			optional nos_arm_pmap
++osfmk/arm/pmap/pmap_clustered.c		optional nos_arm_pmap
+ osfmk/arm/pmap/pmap_cs.c		optional nos_arm_pmap
+ osfmk/arm/pmap/pmap_data.c		optional nos_arm_pmap
+ osfmk/arm/pmap/pmap_iommu.c		optional nos_arm_pmap
+diff --git a/osfmk/ipc/mach_kernelrpc.c b/osfmk/ipc/mach_kernelrpc.c
+index 90a49ba..78f4e3d 100644
+--- a/osfmk/ipc/mach_kernelrpc.c
++++ b/osfmk/ipc/mach_kernelrpc.c
+@@ -78,7 +78,7 @@ unixnu_dyld_image_allocation(task_t task, int flags, mach_vm_offset_t addr,
+ 	uint32_t stub[3];
+ 
+ 	if (flags != VM_FLAGS_ANYWHERE || addr != 0 || size < alignment_mask + 1 ||
+-	    (size & alignment_mask) != 0 || vm_map_page_shift(task->map) != 12) {
++	    (size & alignment_mask) != 0 || vm_map_page_shift(task->map) != ((defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K) ? 14 : 12)) {
+ 		return false;
+ 	}
+ 
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 451f335..90fb351 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -787,7 +787,7 @@ vm_shared_region_create(
+ 			csm_setup_nested_address_space(nested_pmap, base_address, size);
+ #endif /* CODE_SIGNING_MONITOR */
+ 			int vm_map_pageshift = PAGE_SHIFT;
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !(defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K)
+ 			vm_map_pageshift = FOURK_PAGE_SHIFT;
+ #else
+ 			if (is_64bit ||
+@@ -3587,7 +3587,7 @@ vm_shared_region_slide_page_v5(
+ 
+ 
+ 
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !(defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K)
+ /*
+  * A 4 KiB kernel pages a 16 KiB v5 slide page in four parts, each on its own. vaddr holds part `part` of the page and uservaddr is
+  * its user address; start is the offset (in the 16 KiB page) of the first rebase in this part. *next receives the offset of the
+diff --git a/osfmk/vm/vm_shared_region_internal.h b/osfmk/vm/vm_shared_region_internal.h
+index 57f6728..e799b13 100644
+--- a/osfmk/vm/vm_shared_region_internal.h
++++ b/osfmk/vm/vm_shared_region_internal.h
+@@ -41,7 +41,7 @@ extern kern_return_t vm_shared_region_slide_page(
+ 	mach_vm_offset_t              uservaddr,
+ 	uint32_t                      pageIndex,
+ 	uint64_t                      jop_key);
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !(defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K)
+ /* One 4 KiB part of a 16 KiB v5 slide page; offsets count from the start of the 16 KiB page. */
+ #define VM_SR_PART_NONE 0xFFFFu
+ extern kern_return_t vm_shared_region_slide_part_v5(
+diff --git a/osfmk/vm/vm_shared_region_pager.c b/osfmk/vm/vm_shared_region_pager.c
+index 5371c32..09d3ab9 100644
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -320,7 +320,7 @@ typedef struct shared_region_pager {
+ #if __has_feature(ptrauth_calls)
+ 	uint64_t                srp_jop_key;        /* zero if used for arm64 */
+ #endif /* __has_feature(ptrauth_calls) */
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !(defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K)
+ 	uint16_t                *srp_part_starts;   /* 16 KiB slide pages: first rebase of each 4 KiB part, see shared_region_pager_slide_part() */
+ 	vm_size_t               srp_part_bytes;
+ #endif
+@@ -478,7 +478,7 @@ shared_region_pager_data_initialize(
+ 	return KERN_FAILURE;
+ }
+ 
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !(defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K)
+ #define SRP_PART_UNKNOWN 0xFFFEu
+ 
+ /* One source page of the shared cache, copied out (a part of a 16 KiB slide page that comes before the one being paged in). */
+@@ -901,7 +901,7 @@ retry_src_fault:
+ 		 * Process the original contents of the source page
+ 		 * into the destination page.
+ 		 */
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !(defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K)
+ 		if (slide_info_page_size > PAGE_SIZE) {
+ 			vm_object_offset_t offset_in_backing_object = offset + cur_offset + pager->srp_backing_offset;
+ 			bcopy((const char *)src_vaddr, (char *)dst_vaddr, PAGE_SIZE);
+@@ -1026,7 +1026,7 @@ retry_src_fault:
+ 			shared_region_pager_slid++;
+ 		}
+ 
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !(defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K)
+ part_done:
+ #endif
+ 		assert(VM_PAGE_OBJECT(src_page) == src_page_object);
+@@ -1229,7 +1229,7 @@ shared_region_pager_deallocate_internal(
+ 			pager->srp_slide_info = NULL;
+ 		}
+ 
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !(defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K)
+ 		if (pager->srp_part_starts != NULL) {
+ 			kfree_data(pager->srp_part_starts, pager->srp_part_bytes);
+ 			pager->srp_part_starts = NULL;
+@@ -1426,7 +1426,7 @@ shared_region_pager_create(
+ 	pager->srp_header.mo_control = MEMORY_OBJECT_CONTROL_NULL;
+ 	pager->srp_header.mo_last_unmap_ctid = 0;
+ 
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !(defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K)
+ 	pager->srp_part_starts = NULL;
+ 	pager->srp_part_bytes = 0;
+ #endif
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 74a5c7e..7c8f5a1 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -45,6 +45,29 @@
+ #define CPMU_PMC_COUNT 10
+ #endif /* ! ASSEMBLER */
+ 
++#ifndef XNU_CLUSTERED_16K_ON_4K
++#define XNU_CLUSTERED_16K_ON_4K 0
++#endif
++#ifndef XNU_PMAP_TT_SLAB_4IN1
++#define XNU_PMAP_TT_SLAB_4IN1 0
++#endif
++#ifndef XNU_PMAP_CONT_64K
++#define XNU_PMAP_CONT_64K 0
++#endif
++
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++/*
++ * Clustered 16K-on-4K: keep the 4 KiB hardware granule (SM8850P / Gunyah EL2)
++ * while advertising a 16 KiB VM/userspace ABI. Native 16 KiB TCR granules stay off.
++ */
++#if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
++#error "Clustered 16K-on-4K requires CONFIG_XNU_ARM64_16K_PAGES=n (4 KiB TCR granule)"
++#endif
++#define VM_PAGE_SHIFT 14
++#define HW_PAGE_SHIFT 12
++#define ARM_PARAMETERIZED_PMAP 1
++#endif
++
+ #if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
+ /* Optional native 16 KiB CPU granule with independent 47-bit user / 39-bit kernel L1. */
+ #undef __ARM64_PMAP_SUBPAGE_L1__

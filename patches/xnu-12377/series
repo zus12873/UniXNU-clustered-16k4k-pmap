@@ -1,0 +1,4 @@
+# Clustered 16K-on-4K patches, applied after UniXNU + SM8850 + iceland baseline.
+0001-phase1-clustered-16k-on-4k.patch
+0002-phase2-slab-tlbi-carveout.patch
+0003-phase3-bbm-fault-retry.patch
