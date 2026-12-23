@@ -1,0 +1,51 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 5937b40..d2ce4dd 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -7070,6 +7070,10 @@ pmap_find_pa_internal(
+ 		pmap_unlock(pmap, PMAP_LOCK_SHARED);
+ 	}
+ 
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++	/* Clustered find_pa returns the 16K frame base plus the 4K sub-offset. */
++	pa = clustered_find_pa_adjust(va, pa);
++#endif
+ 	return pa;
+ }
+ 
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 67addb4..6c5305c 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -40,6 +40,9 @@
+ 
+ #include <machine/atomic.h>
+ #include <arm64/proc_reg.h>
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++#include <arm/pmap/pmap_clustered.h>
++#endif
+ #include <arm64/lowglobals.h>
+ #include <arm/cpu_data_internal.h>
+ #include <arm/misc_protos.h>
+@@ -2555,6 +2558,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	kasan_init();
+ #endif /* KASAN */
+ 
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++	clustered_validate_iceland_carveouts();
++#endif
+ 	arm_vm_physmap_init(args);
+ 	set_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);
+ 
+diff --git a/osfmk/arm64/tlb.h b/osfmk/arm64/tlb.h
+index c0154ab..ac0a141 100644
+--- a/osfmk/arm64/tlb.h
++++ b/osfmk/arm64/tlb.h
+@@ -474,3 +474,7 @@ flush_core_tlb_allrange(uint64_t val)
+ 
+ #endif // __ARM_RANGE_TLBI__
+ 
++
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++#include <arm64/clustered_tlbi.h>
++#endif

@@ -1,0 +1,52 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 3b7cb7f..1d7e3fb 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -63,6 +63,9 @@
+ #include <vm/vm_page.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_fault.h>
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++#include <arm/pmap/pmap_clustered.h>
++#endif
+ #include <vm/vm_kern.h>
+ #include <vm/vm_map_xnu.h>
+ 
+@@ -2053,6 +2056,11 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
+ 		if (result != KERN_SUCCESS) {
+ 
+ 			{
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++				if (clustered_bbm_retry_fault(vm_fault_addr)) {
++					return;
++				}
++#endif
+ 				/* We have to fault the page in */
+ 				result = vm_fault(map, vm_fault_addr, fault_type,
+ 				    /* change_wiring */ FALSE, VM_KERN_MEMORY_NONE, THREAD_ABORTSAFE,
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index d1e0819..10c8f08 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -78,6 +78,9 @@
+ #include <kern/backtrace.h>
+ #include <kern/counter.h>
+ #include <kern/task.h>
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++#include <arm/pmap/pmap_clustered.h>
++#endif
+ #include <kern/thread.h>
+ #include <kern/telemetry.h>
+ #include <kern/sched_prim.h>
+@@ -4492,6 +4495,11 @@ vm_fault(
+ 		.fi_change_wiring = change_wiring,
+ 	};
+ 
++#if defined(XNU_CLUSTERED_16K_ON_4K) && XNU_CLUSTERED_16K_ON_4K
++	if (clustered_bbm_retry_fault(vaddr)) {
++		return KERN_SUCCESS;
++	}
++#endif
+ 	return vm_fault_internal(map, vaddr, fault_type, wire_tag,
+ 	           caller_pmap, caller_pmap_addr,
+ 	           NULL, &fault_info, NULL);

@@ -1,0 +1,20 @@
+diff --git a/ArmSmmu4KLive.c b/ArmSmmu4KLive.c
+index b245868..40b71ef 100644
+--- a/ArmSmmu4KLive.c
++++ b/ArmSmmu4KLive.c
+@@ -57,8 +57,14 @@ static int can_l3_contig(const ArmSmmu4KRange *r,uint64_t iova)
+ {
+     const uint64_t pa=r->physical+(iova-r->iova);
+     const uint64_t va_blk=iova&~(CONTIG_64K-1);
+-    return va_blk>=r->iova && (va_blk-r->iova)+CONTIG_64K<=r->bytes &&
++    const int aligned = va_blk>=r->iova && (va_blk-r->iova)+CONTIG_64K<=r->bytes &&
+         ((iova^pa)&(CONTIG_64K-1))==0;
++#ifdef ARM_SMMU4K_CLUSTERED_16K
++    /* CPU clustered 16K pages contribute four contiguous 4K SMMU leaves. */
++    if (aligned && ((iova & UINT64_C(0x3fff)) == 0 || (iova & UINT64_C(0xffff)) < CONTIG_64K))
++        return 1;
++#endif
++    return aligned;
+ }
+ static uint64_t descriptor(const ArmSmmu4KRange *r,uint64_t iova)
+ {

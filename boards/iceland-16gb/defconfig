@@ -1,0 +1,7 @@
+# OnePlus Pad 3 Pro 16 GB clustered 16K-on-4K overlay
+# Inherits iceland_macos_defconfig from zhangxucheng018/UniXNU-iceland.
+CONFIG_XNU_CLUSTERED_16K_ON_4K=y
+CONFIG_XNU_PMAP_TT_SLAB_4IN1=y
+CONFIG_XNU_PMAP_CONT_64K=y
+CONFIG_XNU_ARM64_16K_PAGES=n
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=n
